@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Auto Topic Marker for DaVinci Resolve
-Экспортирует субтитры, отправляет в локальную LLM и создаёт маркеры тем на таймлайне
+Exports subtitles, sends text to a local LLM, and creates topic markers on the timeline
 """
 
 import json
@@ -14,59 +14,59 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import timedelta
 
-# ============= НАСТРОЙКИ =============
-# Заполните эти параметры под вашу систему
-LLM_API_BASE = "http://localhost:1234/v1"  # URL вашего LLM Studio (обычно localhost:1234)
-LLM_API_KEY = "not-needed"                  # Если не требуется, оставьте "not-needed"
-LLM_MODEL = "qwen3-14b"               # Название модели, которую вы используете
-MANUAL_SRT_PATH = ""                  # Если авто-экспорт недоступен, укажите путь к .srt здесь
-AUTO_CREATE_SUBTITLES_FROM_AUDIO = False    # Создать субтитры из аудио, если нет готового SRT
-SUBTITLE_TRACK_INDEX = 0                    # 0 = авто-поиск, иначе номер subtitle track (1..N)
+# ============= SETTINGS =============
+# Fill these parameters for your environment
+LLM_API_BASE = "http://localhost:1234/v1"  # LM Studio API URL (usually localhost:1234)
+LLM_API_KEY = "not-needed"                  # Keep "not-needed" if auth is not required
+LLM_MODEL = "qwen3-14b"                     # Model name to use
+MANUAL_SRT_PATH = ""                        # Optional .srt path if auto-export is unavailable
+AUTO_CREATE_SUBTITLES_FROM_AUDIO = False    # Create subtitles from audio if no SRT is available
+SUBTITLE_TRACK_INDEX = 0                    # 0 = auto-detect, otherwise subtitle track number (1..N)
 
-# Настройки для анализа
-MAX_CHARS_PER_REQUEST = 16000  # Макс. символов для отправки в LLM (чтобы не превысить контекст)
-TEMPERATURE = 0.2              # Температура генерации (меньше = более детерминированно)
-USE_RESPONSE_FORMAT = True     # Включить response_format в /chat/completions
-CHUNK_OVERLAP_LINES = 3        # Перекрытие строк между чанками для более ровных границ тем
-PRINT_RUTUBE_CHAPTERS = True   # Печатать главы в формате RUTUBE: ЧЧ:ММ:СС - Название
-RUTUBE_CHAPTERS_PATH = ""      # Путь для сохранения глав (например C:\\Temp\\rutube_chapters.txt)
-# =====================================
+# Analysis settings
+MAX_CHARS_PER_REQUEST = 16000  # Max chars sent to LLM in one request (context protection)
+TEMPERATURE = 0.2              # Lower value = more deterministic generation
+USE_RESPONSE_FORMAT = True     # Enable response_format in /chat/completions
+CHUNK_OVERLAP_LINES = 3        # Line overlap between chunks for smoother boundaries
+PRINT_RUTUBE_CHAPTERS = True   # Print both chapter formats (YouTube first, then Rutube)
+RUTUBE_CHAPTERS_PATH = ""      # Optional output path (for both chapter blocks)
+# ====================================
 
 def get_resolve():
-    """Подключение к DaVinci Resolve"""
+    """Connect to DaVinci Resolve."""
     try:
-        # Этот объект доступен только внутри среды Resolve
+        # This object exists only inside Resolve runtime.
         return bmd.scriptapp("Resolve")
     except NameError:
-        print("ОШИБКА: Скрипт должен запускаться из DaVinci Resolve")
+        print("ERROR: This script must be run from DaVinci Resolve.")
         return None
 
 def get_manual_srt_path():
-    """Возвращает путь к SRT из настроек или интерактивного ввода"""
+    """Return SRT path from settings or interactive input."""
     configured = (MANUAL_SRT_PATH or "").strip().strip('"')
     if configured and os.path.exists(configured):
-        print(f"Используется SRT из настроек: {configured}")
+        print(f"Using SRT from settings: {configured}")
         return configured
     if configured:
-        print(f"MANUAL_SRT_PATH указан, но файл не найден: {configured}")
+        print(f"MANUAL_SRT_PATH is set, but file was not found: {configured}")
 
-    print("Можно экспортировать субтитры вручную и указать путь к файлу.")
+    print("You can export subtitles manually and provide the file path.")
     try:
-        manual = input("Введите полный путь к SRT-файлу (или нажмите Enter для отмены): ")
+        manual = input("Enter full path to SRT file (or press Enter to cancel): ")
     except Exception:
         manual = None
     if manual:
         manual = manual.strip().strip('"')
         if os.path.exists(manual):
             return manual
-        print(f"Файл не найден: {manual}")
+        print(f"File not found: {manual}")
     return None
 
 def create_subtitles_from_audio(resolve, timeline):
-    """Пытается создать субтитры из аудио через Timeline.CreateSubtitlesFromAudio"""
+    """Try creating subtitles from audio via Timeline.CreateSubtitlesFromAudio."""
     create_func = getattr(timeline, "CreateSubtitlesFromAudio", None)
     if not callable(create_func):
-        print("CreateSubtitlesFromAudio недоступен в этой версии Resolve.")
+        print("CreateSubtitlesFromAudio is not available in this Resolve version.")
         return False
 
     settings = {}
@@ -89,16 +89,16 @@ def create_subtitles_from_audio(resolve, timeline):
     try:
         success = create_func(settings)
         if success:
-            print("Субтитры созданы из аудио (CreateSubtitlesFromAudio).")
+            print("Subtitles were created from audio (CreateSubtitlesFromAudio).")
             return True
-        print("CreateSubtitlesFromAudio вернул False.")
+        print("CreateSubtitlesFromAudio returned False.")
         return False
     except Exception as e:
-        print(f"Ошибка CreateSubtitlesFromAudio: {e}")
+        print(f"CreateSubtitlesFromAudio error: {e}")
         return False
 
 def parse_fps_value(fps_value):
-    """Преобразует FPS из значений Resolve (например, '29.97 DF') в float."""
+    """Parse Resolve FPS values (for example, '29.97 DF') into float."""
     if isinstance(fps_value, (int, float)):
         return float(fps_value)
     s = str(fps_value or "").strip().upper().replace("DF", "").strip()
@@ -107,7 +107,7 @@ def parse_fps_value(fps_value):
     return float(s)
 
 def frame_to_srt_time(frame, fps):
-    """Преобразует номер кадра в формат времени SRT: HH:MM:SS,mmm."""
+    """Convert frame number to SRT time format: HH:MM:SS,mmm."""
     seconds = float(frame) / float(fps)
     td = timedelta(seconds=seconds)
     total_ms = int(td.total_seconds() * 1000)
@@ -118,7 +118,7 @@ def frame_to_srt_time(frame, fps):
     return f"{hh:02d}:{mm:02d}:{ss:02d},{ms:03d}"
 
 def extract_subtitle_item_text(item):
-    """Извлекает текст subtitle item через GetName() и fallback GetProperty()."""
+    """Extract subtitle item text via GetName() with GetProperty() fallback."""
     text = ""
     try:
         text = item.GetName() or ""
@@ -141,7 +141,7 @@ def extract_subtitle_item_text(item):
     return ""
 
 def export_srt_from_subtitle_track(project, timeline, track_idx, out_path):
-    """Экспортирует SRT напрямую из subtitle track без Deliver-рендера."""
+    """Export SRT directly from subtitle track without Deliver render."""
     fps_raw = project.GetSetting("timelineFrameRate") or timeline.GetSetting("timelineFrameRate") or 25
     try:
         fps = parse_fps_value(fps_raw)
@@ -181,13 +181,13 @@ def export_srt_from_subtitle_track(project, timeline, track_idx, out_path):
     return out_path
 
 def export_srt_from_timeline_tracks(project, timeline):
-    """Пытается экспортировать SRT из subtitle track (выбранного или авто-найденного)."""
+    """Try exporting SRT from subtitle track (selected or auto-detected)."""
     temp_dir = tempfile.gettempdir()
     out_path = os.path.join(temp_dir, f"temp_subtitles_{int(time.time())}.srt")
 
     track_count_fn = getattr(timeline, "GetTrackCount", None)
     if not callable(track_count_fn):
-        print("GetTrackCount недоступен; экспорт из subtitle track пропущен.")
+        print("GetTrackCount is unavailable; subtitle track export was skipped.")
         return None
 
     try:
@@ -195,7 +195,7 @@ def export_srt_from_timeline_tracks(project, timeline):
     except Exception:
         total_sub_tracks = 0
     if total_sub_tracks < 1:
-        print("На таймлайне нет subtitle track.")
+        print("No subtitle tracks found on the timeline.")
         return None
 
     track_candidates = []
@@ -209,15 +209,15 @@ def export_srt_from_timeline_tracks(project, timeline):
             continue
         path = export_srt_from_subtitle_track(project, timeline, idx, out_path)
         if path and os.path.exists(path):
-            print(f"Субтитры собраны из subtitle track {idx}: {path}")
+            print(f"Subtitles collected from subtitle track {idx}: {path}")
             return path
 
-    print("Не удалось собрать SRT из subtitle track.")
+    print("Failed to collect SRT from subtitle track.")
     return None
 
 def export_subtitles_via_render(project, timeline):
     """
-    Экспортирует субтитры через Deliver render settings:
+    Export subtitles via Deliver render settings:
     ExportSubtitle=True + SubtitleFormat='SeparateFile'
     """
     temp_dir = tempfile.gettempdir()
@@ -239,48 +239,48 @@ def export_subtitles_via_render(project, timeline):
     delete_render_job = getattr(project, "DeleteRenderJob", None)
 
     if not (callable(set_render_settings) and callable(add_render_job) and callable(start_rendering)):
-        print("Render API недоступен: отсутствует SetRenderSettings/AddRenderJob/StartRendering.")
+        print("Render API is unavailable: missing SetRenderSettings/AddRenderJob/StartRendering.")
         return None
 
     try:
         if not set_render_settings(target_settings):
-            print("SetRenderSettings вернул False.")
+            print("SetRenderSettings returned False.")
             return None
     except Exception as e:
-        print(f"Ошибка SetRenderSettings: {e}")
+        print(f"SetRenderSettings error: {e}")
         return None
 
     job_id = None
     try:
         job_id = add_render_job()
     except Exception as e:
-        print(f"Ошибка AddRenderJob: {e}")
+        print(f"AddRenderJob error: {e}")
         return None
 
     if not job_id:
-        print("AddRenderJob не вернул job id.")
+        print("AddRenderJob did not return a job ID.")
         return None
 
     try:
         start_ok = start_rendering(job_id)
         if start_ok is False:
-            print("StartRendering вернул False.")
+            print("StartRendering returned False.")
             return None
     except TypeError:
-        # На некоторых версиях StartRendering вызывается без аргументов.
+        # On some Resolve versions, StartRendering is called without arguments.
         try:
             start_ok = start_rendering()
             if start_ok is False:
-                print("StartRendering() вернул False.")
+                print("StartRendering() returned False.")
                 return None
         except Exception as e:
-            print(f"Ошибка StartRendering: {e}")
+            print(f"StartRendering error: {e}")
             return None
     except Exception as e:
-        print(f"Ошибка StartRendering: {e}")
+        print(f"StartRendering error: {e}")
         return None
 
-    # Ожидаем завершения рендера с таймаутом.
+    # Wait for render completion with timeout.
     deadline = time.time() + 120
     if callable(is_rendering):
         while time.time() < deadline:
@@ -293,7 +293,7 @@ def export_subtitles_via_render(project, timeline):
     else:
         time.sleep(3)
 
-    # Ищем файл субтитров, созданный рендером.
+    # Look for subtitle file produced by render.
     candidates = []
     for ext in (".srt", ".vtt", ".txt", ".ttml"):
         path = os.path.join(temp_dir, base_name + ext)
@@ -304,7 +304,7 @@ def export_subtitles_via_render(project, timeline):
             candidates.append(subtitle_variant)
 
     if not candidates:
-        # fallback: ищем файлы с префиксом имени
+        # Fallback: search files by base name prefix.
         try:
             for name in os.listdir(temp_dir):
                 lower_name = name.lower()
@@ -322,25 +322,25 @@ def export_subtitles_via_render(project, timeline):
             pass
 
     if not candidates:
-        print("Render завершился, но файл субтитров не найден.")
+        print("Render finished, but subtitle file was not found.")
         return None
 
     candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return candidates[0]
 
 def export_subtitles_from_timeline(resolve):
-    """Экспортирует субтитры из текущего таймлайна во временный SRT файл"""
+    """Export subtitles from current timeline into a temporary SRT file."""
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
-        print("Ошибка: Нет открытого проекта")
+        print("Error: no open project.")
         return None
     
     timeline = project.GetCurrentTimeline()
     if not timeline:
-        print("Ошибка: Нет открытого таймлайна")
+        print("Error: no open timeline.")
         return None
     
-    # В разных версиях API имя метода и сигнатура отличаются.
+    # Method names/signatures differ between Resolve API versions.
     temp_dir = tempfile.gettempdir()
     srt_path = os.path.join(temp_dir, "temp_subtitles.srt")
     export_variants = (
@@ -357,42 +357,42 @@ def export_subtitles_from_timeline(resolve):
         try:
             success = export_func(*args)
             if success:
-                print(f"Субтитры экспортированы методом {method_name}: {srt_path}")
+                print(f"Subtitles exported using {method_name}: {srt_path}")
                 return srt_path
         except TypeError:
-            # Несовместимая сигнатура, пробуем следующий вариант.
+            # Incompatible signature, try next variant.
             continue
         except Exception as e:
-            print(f"Ошибка экспорта через {method_name}: {e}")
+            print(f"Export error via {method_name}: {e}")
 
-    # Основной fallback: экспорт через render settings (SeparateFile).
-    print("Прямой экспорт недоступен, пробуем собрать SRT из subtitle track...")
+    # Primary fallback: export via render settings (SeparateFile).
+    print("Direct export is unavailable; trying to collect SRT from subtitle track...")
     track_srt_path = export_srt_from_timeline_tracks(project, timeline)
     if track_srt_path and os.path.exists(track_srt_path):
         return track_srt_path
 
-    print("Сбор из subtitle track не удался, пробуем через render settings...")
+    print("Subtitle-track collection failed; trying render settings export...")
     rendered_path = export_subtitles_via_render(project, timeline)
     if rendered_path and os.path.exists(rendered_path):
-        print(f"Субтитры экспортированы через рендер: {rendered_path}")
+        print(f"Subtitles exported via render: {rendered_path}")
         return rendered_path
 
-    # Дополнительный fallback: автогенерация + повтор render-экспорта.
+    # Extra fallback: auto-captions + re-run render export.
     if AUTO_CREATE_SUBTITLES_FROM_AUDIO:
-        print("Пробуем CreateSubtitlesFromAudio перед повторным экспортом...")
+        print("Trying CreateSubtitlesFromAudio before retrying export...")
         if create_subtitles_from_audio(resolve, timeline):
             rendered_path = export_subtitles_via_render(project, timeline)
             if rendered_path and os.path.exists(rendered_path):
-                print(f"Субтитры экспортированы после автогенерации: {rendered_path}")
+                print(f"Subtitles exported after auto-generation: {rendered_path}")
                 return rendered_path
 
-    print("Метод экспорта субтитров недоступен или не сработал в этой версии Resolve.")
+    print("Subtitle export method is unavailable or failed in this Resolve version.")
     return get_manual_srt_path()
 
 def parse_srt_to_text_with_timecodes(srt_path):
     """
-    Преобразует SRT файл в текст с временными метками для отправки в LLM
-    Возвращает строку вида: [00:00:01,000] Текст субтитра
+    Convert SRT file into timecoded text for LLM input.
+    Returns lines in format: [00:00:01,000] Subtitle text
     """
     if not os.path.exists(srt_path):
         return None
@@ -405,17 +405,17 @@ def parse_srt_to_text_with_timecodes(srt_path):
     while i < len(lines):
         line = lines[i].strip()
 
-        # Пропускаем пустые строки и номера субтитров
+        # Skip empty lines and subtitle indexes.
         if not line or line.isdigit():
             i += 1
             continue
 
-        # Проверяем, является ли строка временной меткой (содержит -->)
+        # Check if this line is a time range (contains -->).
         if "-->" in line:
-            # Извлекаем начальное время
+            # Extract start time.
             time_str = line.split(" --> ")[0].strip()
 
-            # Следующая строка - текст субтитра
+            # Next lines contain subtitle text.
             i += 1
             text_lines = []
             while i < len(lines) and lines[i].strip() and "-->" not in lines[i]:
@@ -433,8 +433,8 @@ def parse_srt_to_text_with_timecodes(srt_path):
 
 def normalize_ttml_timecode(value):
     """
-    Приводит TTML time expression к формату ЧЧ:ММ:СС,мс.
-    Поддержка: HH:MM:SS.mmm / HH:MM:SS,mmm / HH:MM:SS:FF.
+    Normalize TTML time expression to HH:MM:SS,mmm.
+    Supported: HH:MM:SS.mmm / HH:MM:SS,mmm / HH:MM:SS:FF.
     """
     raw = (value or "").strip()
     if not raw:
@@ -462,7 +462,7 @@ def normalize_ttml_timecode(value):
 
 def parse_ttml_to_text_with_timecodes(ttml_path):
     """
-    Преобразует TTML в текст с временными метками: [ЧЧ:ММ:СС,мс] Текст
+    Convert TTML into timecoded text: [HH:MM:SS,mmm] Text
     """
     if not os.path.exists(ttml_path):
         return None
@@ -471,7 +471,7 @@ def parse_ttml_to_text_with_timecodes(ttml_path):
         tree = ET.parse(ttml_path)
         root = tree.getroot()
     except Exception as e:
-        print(f"Ошибка чтения TTML: {e}")
+        print(f"TTML read error: {e}")
         return None
 
     formatted_lines = []
@@ -496,7 +496,7 @@ def parse_ttml_to_text_with_timecodes(ttml_path):
 
 def parse_subtitle_file_to_text_with_timecodes(path):
     """
-    Универсальный парсер subtitle-файлов: SRT/TTML.
+    Universal parser for subtitle files: SRT/TTML.
     """
     ext = os.path.splitext(path)[1].lower()
     if ext == ".ttml":
@@ -505,9 +505,9 @@ def parse_subtitle_file_to_text_with_timecodes(path):
 
 def analyze_text_with_llm(text):
     """
-    Отправляет текст в локальную LLM и получает структуру сегментов
+    Send text to local LLM and return segment structure.
     """
-    # Подготавливаем промпт
+    # Build prompt.
     prompt = f"""Ты — помощник видеомонтажёра. Проанализируй текст видео с таймкодами и разбей его на логические тематические сегменты.
 
 ВАЖНО: Таймкоды в ответе должны быть ТОЧНО такими же, как в исходном тексте (формат ЧЧ:ММ:СС,мс). Не округляй и не меняй их.
@@ -542,7 +542,7 @@ def analyze_text_with_llm(text):
 
 JSON ответ:"""
 
-    # Подготовка запроса к OpenAI-совместимому API
+    # Prepare request payload for OpenAI-compatible API.
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {LLM_API_KEY}"
@@ -586,10 +586,10 @@ JSON ответ:"""
             f"{LLM_API_BASE}/chat/completions",
             headers=headers,
             json=payload,
-            timeout=120  # Увеличиваем таймаут для больших текстов
+            timeout=120  # Increased timeout for larger inputs
         )
         if response.status_code >= 400 and USE_RESPONSE_FORMAT:
-            # Некоторые OpenAI-совместимые серверы не поддерживают response_format.
+            # Some OpenAI-compatible servers do not support response_format.
             fallback_payload = dict(payload)
             fallback_payload.pop("response_format", None)
             response = requests.post(
@@ -603,7 +603,7 @@ JSON ответ:"""
             result = response.json()
             content = result['choices'][0]['message']['content']
             
-            # Извлекаем JSON из ответа (на случай, если модель добавила пояснения)
+            # Extract JSON in case model added wrapping text.
             content = content.strip()
             if content.startswith('```json'):
                 content = content[7:]
@@ -613,28 +613,28 @@ JSON ответ:"""
             
             try:
                 parsed = json.loads(content)
-                # Поддержка редких обёрток вида {"segments":[...]}
+                # Support rare wrappers like {"segments":[...]}.
                 if isinstance(parsed, dict) and isinstance(parsed.get("segments"), list):
                     return parsed.get("segments")
                 return parsed
             except json.JSONDecodeError as e:
-                print(f"Ошибка парсинга JSON: {e}")
-                print(f"Полученный ответ: {content[:500]}...")
+                print(f"JSON parse error: {e}")
+                print(f"Received response: {content[:500]}...")
                 return None
         else:
-            print(f"Ошибка API: {response.status_code}")
+            print(f"API error: {response.status_code}")
             print(response.text)
             return None
             
     except requests.exceptions.ConnectionError:
-        print(f"Ошибка подключения к LLM API. Проверьте, запущен ли LLM Studio на {LLM_API_BASE}")
+        print(f"LLM API connection error. Check whether LM Studio (or your backend) is running at {LLM_API_BASE}.")
         return None
     except Exception as e:
-        print(f"Ошибка при запросе к LLM: {e}")
+        print(f"LLM request error: {e}")
         return None
 
 def _split_text_with_timecodes_into_chunks(text, max_chars, overlap_lines=0):
-    """Делит текст вида [time] text на чанки по строкам, не обрезая середину строки."""
+    """Split text lines into chunks without cutting lines in the middle."""
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if not lines:
         return []
@@ -661,7 +661,7 @@ def _split_text_with_timecodes_into_chunks(text, max_chars, overlap_lines=0):
     return chunks
 
 def _normalize_and_deduplicate_segments(segments):
-    """Чистит и удаляет дубли сегментов по start-timecode."""
+    """Normalize and deduplicate segments by start timecode."""
     if not isinstance(segments, list):
         return []
 
@@ -672,7 +672,7 @@ def _normalize_and_deduplicate_segments(segments):
             continue
         start = str(seg.get("start", "")).strip()
         end = str(seg.get("end", "")).strip()
-        title = str(seg.get("title", "Тема")).strip() or "Тема"
+        title = str(seg.get("title", "Topic")).strip() or "Topic"
         description = str(seg.get("description", "")).strip()
 
         if not start:
@@ -695,7 +695,7 @@ def _normalize_and_deduplicate_segments(segments):
     return normalized
 
 def analyze_full_text_with_llm(text):
-    """Анализирует весь текст: по чанкам, затем объединяет сегменты."""
+    """Analyze whole text by chunks and merge returned segments."""
     chunks = _split_text_with_timecodes_into_chunks(
         text,
         max_chars=MAX_CHARS_PER_REQUEST,
@@ -710,26 +710,26 @@ def analyze_full_text_with_llm(text):
     all_segments = []
     total = len(chunks)
     for idx, chunk in enumerate(chunks, start=1):
-        print(f"Анализ чанка {idx}/{total}...")
+        print(f"Analyzing chunk {idx}/{total}...")
         chunk_segments = analyze_text_with_llm(chunk)
         if isinstance(chunk_segments, list):
             all_segments.extend(chunk_segments)
         else:
-            print(f"Предупреждение: чанк {idx} не дал валидный список сегментов.")
+            print(f"Warning: chunk {idx} did not return a valid segment list.")
 
     merged = _normalize_and_deduplicate_segments(all_segments)
     return merged if merged else None
 
 def timecode_to_frames(timecode_str, fps):
     """
-    Конвертирует таймкод (ЧЧ:ММ:СС,мс) в номер кадра
+    Convert timecode (HH:MM:SS,ms) to frame number.
     """
-    # Разбираем формат ЧЧ:ММ:СС,мс
+    # Parse HH:MM:SS,ms format.
     parts = timecode_str.split(':')
     hours = int(parts[0])
     minutes = int(parts[1])
     
-    # Секунды и миллисекунды
+    # Seconds and milliseconds.
     sec_parts = parts[2].split(',')
     seconds = int(sec_parts[0])
     milliseconds = int(sec_parts[1]) if len(sec_parts) > 1 else 0
@@ -738,7 +738,7 @@ def timecode_to_frames(timecode_str, fps):
     return int(total_seconds * fps)
 
 def timecode_to_seconds(timecode_str):
-    """Конвертирует таймкод ЧЧ:ММ:СС[,мс] в секунды (float)."""
+    """Convert timecode HH:MM:SS[,ms] to seconds (float)."""
     parts = str(timecode_str).strip().split(':')
     hours = int(parts[0])
     minutes = int(parts[1])
@@ -752,7 +752,7 @@ def timecode_to_seconds(timecode_str):
     return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0
 
 def seconds_to_hhmmss(seconds_value):
-    """Форматирует секунды в ЧЧ:ММ:СС (без миллисекунд)."""
+    """Format seconds as HH:MM:SS (without milliseconds)."""
     total = max(0, int(seconds_value))
     hh = total // 3600
     mm = (total % 3600) // 60
@@ -761,8 +761,8 @@ def seconds_to_hhmmss(seconds_value):
 
 def normalize_segments_to_timeline_start(resolve, segments):
     """
-    Переводит абсолютные TC (например 01:00:xx) в относительные от начала таймлайна.
-    Нужен для корректных маркеров и вывода глав.
+    Convert absolute TC (for example 01:00:xx) to timeline-relative TC.
+    Needed for correct marker positions and chapter output.
     """
     if not isinstance(segments, list):
         return []
@@ -805,152 +805,212 @@ def normalize_segments_to_timeline_start(resolve, segments):
         normalized.append(fixed)
     return normalized
 
-def format_rutube_chapters(segments):
-    """Возвращает строки глав в строгом формате RUTUBE: ЧЧ:ММ:СС - Название."""
+def _build_chapter_points(segments):
+    """
+    Normalize segments into sorted unique chapter points: (seconds, title).
+    Ensures the first chapter starts at 00:00.
+    """
     if not isinstance(segments, list):
-        return ""
+        return []
 
-    lines = []
-    seen = set()
+    points = []
+    seen_seconds = set()
     for seg in segments:
         if not isinstance(seg, dict):
             continue
-        title = str(seg.get("title", "Тема")).strip() or "Тема"
+        title = str(seg.get("title", "Topic")).strip() or "Topic"
         start = str(seg.get("start", "")).strip()
         if not start:
             continue
         try:
-            stamp = seconds_to_hhmmss(timecode_to_seconds(start))
+            total_seconds = int(timecode_to_seconds(start))
         except Exception:
             continue
-        line = f"{stamp} - {title}"
-        if line in seen:
+        if total_seconds < 0 or total_seconds in seen_seconds:
             continue
-        seen.add(line)
-        lines.append(line)
-    return "\n".join(lines)
+        seen_seconds.add(total_seconds)
+        points.append((total_seconds, title))
+
+    points.sort(key=lambda x: x[0])
+    if not points:
+        return []
+
+    first_title = points[0][1]
+    points[0] = (0, first_title)
+    return points
+
+def _format_youtube_stamp(seconds_value):
+    """Format seconds as YouTube timestamp: mm:ss or hh:mm:ss."""
+    total = max(0, int(seconds_value))
+    hh = total // 3600
+    mm = (total % 3600) // 60
+    ss = total % 60
+    if hh > 0:
+        return f"{hh:02d}:{mm:02d}:{ss:02d}"
+    return f"{mm:02d}:{ss:02d}"
+
+def format_youtube_chapters(segments):
+    """
+    Return YouTube chapters (first):
+    00:00 Title
+    Rules: first stamp 00:00, minimum 3 chapters, no hyphen.
+    """
+    points = _build_chapter_points(segments)
+    if not points:
+        return "", 0
+
+    lines = [f"{_format_youtube_stamp(seconds_value)} {title}" for seconds_value, title in points]
+    return "\n".join(lines), len(lines)
+
+def format_rutube_chapters(segments):
+    """
+    Return Rutube chapters (second):
+    00:00:00 - Title
+    Rules: strict hh:mm:ss and mandatory hyphen separator.
+    """
+    points = _build_chapter_points(segments)
+    if not points:
+        return "", 0
+
+    lines = [f"{seconds_to_hhmmss(seconds_value)} - {title}" for seconds_value, title in points]
+    return "\n".join(lines), len(lines)
 
 def create_markers_on_timeline(resolve, segments):
     """
-    Создаёт маркеры на таймлайне для каждого сегмента
+    Create timeline markers for each segment.
     """
     project = resolve.GetProjectManager().GetCurrentProject()
     timeline = project.GetCurrentTimeline()
     
-    # Получаем FPS таймлайна
+    # Read timeline FPS.
     fps_setting = timeline.GetSetting("timelineFrameRate")
     try:
         fps = float(fps_setting)
     except:
-        fps = 25.0  # По умолчанию, если не удалось получить
+        fps = 25.0  # Fallback default
 
-    # Удаляем существующие маркеры (опционально - можно закомментировать)
+    # Remove existing markers (optional; keep commented by default).
     # timeline.DeleteMarkersByColor("Blue")
     
     markers_created = 0
     for segment in segments:
         try:
-            # Конвертируем таймкод в кадры
+            # Convert timecode to frames.
             start_frame = timecode_to_frames(segment['start'], fps)
             
-            # Добавляем маркер
-            title = segment.get('title', 'Тема')
+            # Add marker.
+            title = segment.get('title', 'Topic')
             description = segment.get('description', '')
             
-            # Используем синий цвет для маркеров тем
+            # Use blue color for topic markers.
             timeline.AddMarker(
                 start_frame, 
                 "Blue", 
                 title, 
                 description, 
-                1  # Продолжительность в кадрах (1 = моментальный маркер)
+                1  # Marker duration in frames (1 = instant marker)
             )
             markers_created += 1
-            print(f"Маркер добавлен: [{segment['start']}] {title}")
+            print(f"Marker added: [{segment['start']}] {title}")
             
         except Exception as e:
-            print(f"Ошибка при создании маркера для {segment.get('start', '?')}: {e}")
+            print(f"Error creating marker for {segment.get('start', '?')}: {e}")
     
     return markers_created
 
 def main():
-    """Основная функция"""
+    """Main entry point."""
     print("=" * 50)
     print("Auto Topic Marker for DaVinci Resolve")
     print("=" * 50)
     
-    # Подключаемся к Resolve
+    # Connect to Resolve.
     resolve = get_resolve()
     if not resolve:
         try:
-            input("Нажмите Enter для выхода...")
+            input("Press Enter to exit...")
         except Exception:
             pass
         return
     
-    # Шаг 1: Экспортируем субтитры
-    print("\n[1/4] Экспорт субтитров из таймлайна...")
+    # Step 1: export subtitles.
+    print("\n[1/4] Exporting subtitles from timeline...")
     srt_path = export_subtitles_from_timeline(resolve)
     if not srt_path:
-        print("Ошибка: Не удалось экспортировать субтитры")
+        print("Error: failed to export subtitles.")
         try:
-            input("Нажмите Enter для выхода...")
+            input("Press Enter to exit...")
         except Exception:
             pass
         return
     
-    # Шаг 2: Парсим SRT в текст с таймкодами
-    print("\n[2/4] Анализ субтитров...")
+    # Step 2: parse subtitle file into timecoded text.
+    print("\n[2/4] Parsing subtitles...")
     text_with_timecodes = parse_subtitle_file_to_text_with_timecodes(srt_path)
     if not text_with_timecodes:
-        print("Ошибка: Не удалось прочитать субтитры")
+        print("Error: failed to read subtitles.")
         try:
-            input("Нажмите Enter для выхода...")
+            input("Press Enter to exit...")
         except Exception:
             pass
         return
     
-    print(f"Загружено {len(text_with_timecodes)} символов текста с таймкодами")
+    print(f"Loaded {len(text_with_timecodes)} characters of timecoded text.")
     
-    # Шаг 3: Отправляем в LLM
-    print("\n[3/4] Отправка запроса в локальную LLM...")
-    print(f"Подключение к: {LLM_API_BASE}")
-    print("Это может занять некоторое время...")
+    # Step 3: send text to LLM.
+    print("\n[3/4] Sending request to local LLM/backend...")
+    print(f"Connecting to: {LLM_API_BASE}")
+    print("This may take some time...")
     
     segments = analyze_full_text_with_llm(text_with_timecodes)
     if not segments:
-        print("Ошибка: Не удалось получить ответ от LLM")
+        print("Error: failed to get a valid response from LLM/backend.")
         try:
-            input("Нажмите Enter для выхода...")
+            input("Press Enter to exit...")
         except Exception:
             pass
         return
 
     segments = normalize_segments_to_timeline_start(resolve, segments)
     
-    print(f"Получено {len(segments)} тематических сегментов")
+    print(f"Received {len(segments)} topic segments.")
 
     if PRINT_RUTUBE_CHAPTERS:
-        rutube_text = format_rutube_chapters(segments)
+        youtube_text, youtube_count = format_youtube_chapters(segments)
+        rutube_text, rutube_count = format_rutube_chapters(segments)
+
+        if youtube_text:
+            print("\nYouTube chapters:")
+            print(youtube_text)
         if rutube_text:
-            print("\nГлавы для RUTUBE (строгий формат):")
+            print("\nRutube chapters:")
             print(rutube_text)
-            if RUTUBE_CHAPTERS_PATH:
-                try:
-                    with open(RUTUBE_CHAPTERS_PATH, "w", encoding="utf-8") as f:
-                        f.write(rutube_text + "\n")
-                    print(f"Сохранено в файл: {RUTUBE_CHAPTERS_PATH}")
-                except Exception as e:
-                    print(f"Не удалось сохранить главы в файл: {e}")
+
+        min_count = min(youtube_count, rutube_count)
+        if min_count and min_count < 3:
+            print(f"\nWARNING: only {min_count} chapters generated. YouTube/Rutube usually require at least 3 chapters.")
+
+        if RUTUBE_CHAPTERS_PATH and (youtube_text or rutube_text):
+            try:
+                blocks = []
+                if youtube_text:
+                    blocks.append("YouTube chapters:\n" + youtube_text)
+                if rutube_text:
+                    blocks.append("Rutube chapters:\n" + rutube_text)
+                with open(RUTUBE_CHAPTERS_PATH, "w", encoding="utf-8") as f:
+                    f.write("\n\n".join(blocks) + "\n")
+                print(f"Saved chapters to file: {RUTUBE_CHAPTERS_PATH}")
+            except Exception as e:
+                print(f"Failed to save chapters to file: {e}")
     
-    # Шаг 4: Создаём маркеры
-    print("\n[4/4] Создание маркеров на таймлайне...")
+    # Step 4: create timeline markers.
+    print("\n[4/4] Creating timeline markers...")
     markers_count = create_markers_on_timeline(resolve, segments)
     
-    print(f"\n✅ Готово! Создано {markers_count} маркеров на таймлайне")
-    print("Маркеры отображаются синим цветом на таймлайне")
+    print(f"\nDone. Created {markers_count} markers on the timeline.")
+    print("Markers are displayed in blue on the timeline.")
     
-    # Удаляем временный файл
+    # Remove temporary subtitle file.
     temp_dir = os.path.abspath(tempfile.gettempdir())
     try:
         abs_srt_path = os.path.abspath(srt_path)
@@ -960,7 +1020,7 @@ def main():
         pass
 
     try:
-        input("\nНажмите Enter для завершения...")
+        input("\nPress Enter to finish...")
     except Exception:
         pass
 
