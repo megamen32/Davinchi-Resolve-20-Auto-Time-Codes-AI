@@ -10,14 +10,18 @@ import requests
 import os
 import tempfile
 import time
+import re
+import xml.etree.ElementTree as ET
+from datetime import timedelta
 
 # ============= НАСТРОЙКИ =============
 # Заполните эти параметры под вашу систему
 LLM_API_BASE = "http://localhost:1234/v1"  # URL вашего LLM Studio (обычно localhost:1234)
 LLM_API_KEY = "not-needed"                  # Если не требуется, оставьте "not-needed"
-LLM_MODEL = "qwen3-14b"               # Название модели, которую вы используете
+LLM_MODEL = "liquid/lfm2.5-1.2b"               # Название модели, которую вы используете
 MANUAL_SRT_PATH = ""                  # Если авто-экспорт недоступен, укажите путь к .srt здесь
 AUTO_CREATE_SUBTITLES_FROM_AUDIO = False    # Создать субтитры из аудио, если нет готового SRT
+SUBTITLE_TRACK_INDEX = 0                    # 0 = авто-поиск, иначе номер subtitle track (1..N)
 
 # Настройки для анализа
 MAX_CHARS_PER_REQUEST = 4096  # Макс. символов для отправки в LLM (чтобы не превысить контекст)
@@ -89,6 +93,124 @@ def create_subtitles_from_audio(resolve, timeline):
         print(f"Ошибка CreateSubtitlesFromAudio: {e}")
         return False
 
+def parse_fps_value(fps_value):
+    """Преобразует FPS из значений Resolve (например, '29.97 DF') в float."""
+    if isinstance(fps_value, (int, float)):
+        return float(fps_value)
+    s = str(fps_value or "").strip().upper().replace("DF", "").strip()
+    if not s:
+        return 25.0
+    return float(s)
+
+def frame_to_srt_time(frame, fps):
+    """Преобразует номер кадра в формат времени SRT: HH:MM:SS,mmm."""
+    seconds = float(frame) / float(fps)
+    td = timedelta(seconds=seconds)
+    total_ms = int(td.total_seconds() * 1000)
+    hh = total_ms // 3600000
+    mm = (total_ms % 3600000) // 60000
+    ss = (total_ms % 60000) // 1000
+    ms = total_ms % 1000
+    return f"{hh:02d}:{mm:02d}:{ss:02d},{ms:03d}"
+
+def extract_subtitle_item_text(item):
+    """Извлекает текст subtitle item через GetName() и fallback GetProperty()."""
+    text = ""
+    try:
+        text = item.GetName() or ""
+    except Exception:
+        text = ""
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text:
+        return text
+
+    try:
+        props = item.GetProperty() or {}
+    except Exception:
+        props = {}
+
+    for key in ("Text", "Name", "StyledText", "Clip Name"):
+        value = props.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return ""
+
+def export_srt_from_subtitle_track(project, timeline, track_idx, out_path):
+    """Экспортирует SRT напрямую из subtitle track без Deliver-рендера."""
+    fps_raw = project.GetSetting("timelineFrameRate") or timeline.GetSetting("timelineFrameRate") or 25
+    try:
+        fps = parse_fps_value(fps_raw)
+    except Exception:
+        fps = 25.0
+
+    try:
+        items = timeline.GetItemListInTrack("subtitle", track_idx) or []
+    except Exception:
+        items = []
+    if not items:
+        return None
+
+    lines = []
+    n = 1
+    for item in items:
+        try:
+            start = int(item.GetStart(False))
+            end = int(item.GetEnd(False))
+        except Exception:
+            continue
+        if end <= start:
+            continue
+
+        text = extract_subtitle_item_text(item)
+        lines.append(str(n))
+        lines.append(f"{frame_to_srt_time(start, fps)} --> {frame_to_srt_time(end, fps)}")
+        lines.append(text if text else " ")
+        lines.append("")
+        n += 1
+
+    if n == 1:
+        return None
+
+    with open(out_path, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(lines))
+    return out_path
+
+def export_srt_from_timeline_tracks(project, timeline):
+    """Пытается экспортировать SRT из subtitle track (выбранного или авто-найденного)."""
+    temp_dir = tempfile.gettempdir()
+    out_path = os.path.join(temp_dir, f"temp_subtitles_{int(time.time())}.srt")
+
+    track_count_fn = getattr(timeline, "GetTrackCount", None)
+    if not callable(track_count_fn):
+        print("GetTrackCount недоступен; экспорт из subtitle track пропущен.")
+        return None
+
+    try:
+        total_sub_tracks = int(track_count_fn("subtitle") or 0)
+    except Exception:
+        total_sub_tracks = 0
+    if total_sub_tracks < 1:
+        print("На таймлайне нет subtitle track.")
+        return None
+
+    track_candidates = []
+    if isinstance(SUBTITLE_TRACK_INDEX, int) and SUBTITLE_TRACK_INDEX > 0:
+        track_candidates = [SUBTITLE_TRACK_INDEX]
+    else:
+        track_candidates = list(range(1, total_sub_tracks + 1))
+
+    for idx in track_candidates:
+        if idx < 1 or idx > total_sub_tracks:
+            continue
+        path = export_srt_from_subtitle_track(project, timeline, idx, out_path)
+        if path and os.path.exists(path):
+            print(f"Субтитры собраны из subtitle track {idx}: {path}")
+            return path
+
+    print("Не удалось собрать SRT из subtitle track.")
+    return None
+
 def export_subtitles_via_render(project, timeline):
     """
     Экспортирует субтитры через Deliver render settings:
@@ -101,7 +223,7 @@ def export_subtitles_via_render(project, timeline):
         "TargetDir": temp_dir,
         "CustomName": base_name,
         "ExportVideo": False,
-        "ExportAudio": False,
+        "ExportAudio": True,
         "ExportSubtitle": True,
         "SubtitleFormat": "SeparateFile",
     }
@@ -169,10 +291,13 @@ def export_subtitles_via_render(project, timeline):
 
     # Ищем файл субтитров, созданный рендером.
     candidates = []
-    for ext in (".srt", ".vtt", ".txt"):
+    for ext in (".srt", ".vtt", ".txt", ".ttml"):
         path = os.path.join(temp_dir, base_name + ext)
         if os.path.exists(path):
             candidates.append(path)
+        subtitle_variant = os.path.join(temp_dir, f"{base_name}_Subtitle 1{ext}")
+        if os.path.exists(subtitle_variant):
+            candidates.append(subtitle_variant)
 
     if not candidates:
         # fallback: ищем файлы с префиксом имени
@@ -181,7 +306,7 @@ def export_subtitles_via_render(project, timeline):
                 lower_name = name.lower()
                 if not lower_name.startswith(base_name.lower()):
                     continue
-                if lower_name.endswith((".srt", ".vtt", ".txt")):
+                if lower_name.endswith((".srt", ".vtt", ".txt", ".ttml")):
                     candidates.append(os.path.join(temp_dir, name))
         except Exception:
             pass
@@ -237,7 +362,12 @@ def export_subtitles_from_timeline(resolve):
             print(f"Ошибка экспорта через {method_name}: {e}")
 
     # Основной fallback: экспорт через render settings (SeparateFile).
-    print("Прямой экспорт недоступен, пробуем через render settings...")
+    print("Прямой экспорт недоступен, пробуем собрать SRT из subtitle track...")
+    track_srt_path = export_srt_from_timeline_tracks(project, timeline)
+    if track_srt_path and os.path.exists(track_srt_path):
+        return track_srt_path
+
+    print("Сбор из subtitle track не удался, пробуем через render settings...")
     rendered_path = export_subtitles_via_render(project, timeline)
     if rendered_path and os.path.exists(rendered_path):
         print(f"Субтитры экспортированы через рендер: {rendered_path}")
@@ -262,42 +392,112 @@ def parse_srt_to_text_with_timecodes(srt_path):
     """
     if not os.path.exists(srt_path):
         return None
-    
+
     formatted_lines = []
-    current_line = ""
-    
-    with open(srt_path, 'r', encoding='utf-8') as f:
+    with open(srt_path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
-    
+
     i = 0
     while i < len(lines):
         line = lines[i].strip()
-        
+
         # Пропускаем пустые строки и номера субтитров
         if not line or line.isdigit():
             i += 1
             continue
-        
+
         # Проверяем, является ли строка временной меткой (содержит -->)
-        if '-->' in line:
+        if "-->" in line:
             # Извлекаем начальное время
-            time_str = line.split(' --> ')[0].strip()
-            
+            time_str = line.split(" --> ")[0].strip()
+
             # Следующая строка - текст субтитра
             i += 1
             text_lines = []
-            while i < len(lines) and lines[i].strip() and '-->' not in lines[i]:
+            while i < len(lines) and lines[i].strip() and "-->" not in lines[i]:
                 text_lines.append(lines[i].strip())
                 i += 1
-            
+
             if text_lines:
-                text = ' '.join(text_lines)
+                text = " ".join(text_lines)
                 formatted_lines.append(f"[{time_str}] {text}")
             continue
         else:
             i += 1
-    
-    return '\n'.join(formatted_lines)
+
+    return "\n".join(formatted_lines)
+
+def normalize_ttml_timecode(value):
+    """
+    Приводит TTML time expression к формату ЧЧ:ММ:СС,мс.
+    Поддержка: HH:MM:SS.mmm / HH:MM:SS,mmm / HH:MM:SS:FF.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+
+    if "." in raw:
+        head, frac = raw.split(".", 1)
+        ms = (frac + "000")[:3]
+        return f"{head},{ms}"
+
+    if "," in raw:
+        head, frac = raw.split(",", 1)
+        ms = (frac + "000")[:3]
+        return f"{head},{ms}"
+
+    parts = raw.split(":")
+    if len(parts) == 4 and parts[-1].isdigit():
+        ff = int(parts[-1])
+        ms = int((ff / 25.0) * 1000)
+        return f"{parts[0]}:{parts[1]}:{parts[2]},{ms:03d}"
+
+    if re.match(r"^\d{2}:\d{2}:\d{2}$", raw):
+        return raw + ",000"
+    return raw
+
+def parse_ttml_to_text_with_timecodes(ttml_path):
+    """
+    Преобразует TTML в текст с временными метками: [ЧЧ:ММ:СС,мс] Текст
+    """
+    if not os.path.exists(ttml_path):
+        return None
+
+    try:
+        tree = ET.parse(ttml_path)
+        root = tree.getroot()
+    except Exception as e:
+        print(f"Ошибка чтения TTML: {e}")
+        return None
+
+    formatted_lines = []
+    for elem in root.iter():
+        if not elem.tag.lower().endswith("p"):
+            continue
+        begin = elem.attrib.get("begin")
+        if not begin:
+            continue
+
+        time_str = normalize_ttml_timecode(begin)
+        if not time_str:
+            continue
+
+        text = " ".join("".join(elem.itertext()).split())
+        if text:
+            formatted_lines.append(f"[{time_str}] {text}")
+
+    if not formatted_lines:
+        return None
+    return "\n".join(formatted_lines)
+
+def parse_subtitle_file_to_text_with_timecodes(path):
+    """
+    Универсальный парсер subtitle-файлов: SRT/TTML.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".ttml":
+        return parse_ttml_to_text_with_timecodes(path)
+    return parse_srt_to_text_with_timecodes(path)
 
 def analyze_text_with_llm(text):
     """
@@ -472,19 +672,16 @@ def main():
     print("\n[1/4] Экспорт субтитров из таймлайна...")
     srt_path = export_subtitles_from_timeline(resolve)
     if not srt_path:
-        # Повторный шанс для ручного режима.
-        srt_path = get_manual_srt_path()
-        if not srt_path:
-            print("Ошибка: Не удалось экспортировать субтитры")
-            try:
-                input("Нажмите Enter для выхода...")
-            except Exception:
-                pass
-            return
+        print("Ошибка: Не удалось экспортировать субтитры")
+        try:
+            input("Нажмите Enter для выхода...")
+        except Exception:
+            pass
+        return
     
     # Шаг 2: Парсим SRT в текст с таймкодами
     print("\n[2/4] Анализ субтитров...")
-    text_with_timecodes = parse_srt_to_text_with_timecodes(srt_path)
+    text_with_timecodes = parse_subtitle_file_to_text_with_timecodes(srt_path)
     if not text_with_timecodes:
         print("Ошибка: Не удалось прочитать субтитры")
         try:
