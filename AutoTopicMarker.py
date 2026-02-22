@@ -28,6 +28,8 @@ MAX_CHARS_PER_REQUEST = 16000  # Макс. символов для отправ�
 TEMPERATURE = 0.2              # Температура генерации (меньше = более детерминированно)
 USE_RESPONSE_FORMAT = True     # Включить response_format в /chat/completions
 CHUNK_OVERLAP_LINES = 3        # Перекрытие строк между чанками для более ровных границ тем
+PRINT_RUTUBE_CHAPTERS = True   # Печатать главы в формате RUTUBE: ЧЧ:ММ:СС - Название
+RUTUBE_CHAPTERS_PATH = ""      # Путь для сохранения глав (например C:\\Temp\\rutube_chapters.txt)
 # =====================================
 
 def get_resolve():
@@ -735,6 +737,99 @@ def timecode_to_frames(timecode_str, fps):
     total_seconds = hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0
     return int(total_seconds * fps)
 
+def timecode_to_seconds(timecode_str):
+    """Конвертирует таймкод ЧЧ:ММ:СС[,мс] в секунды (float)."""
+    parts = str(timecode_str).strip().split(':')
+    hours = int(parts[0])
+    minutes = int(parts[1])
+    sec_part = parts[2]
+    if ',' in sec_part:
+        sec_str, ms_str = sec_part.split(',', 1)
+    else:
+        sec_str, ms_str = sec_part, "0"
+    seconds = int(sec_str)
+    milliseconds = int(ms_str[:3].ljust(3, "0")) if ms_str else 0
+    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0
+
+def seconds_to_hhmmss(seconds_value):
+    """Форматирует секунды в ЧЧ:ММ:СС (без миллисекунд)."""
+    total = max(0, int(seconds_value))
+    hh = total // 3600
+    mm = (total % 3600) // 60
+    ss = total % 60
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+def normalize_segments_to_timeline_start(resolve, segments):
+    """
+    Переводит абсолютные TC (например 01:00:xx) в относительные от начала таймлайна.
+    Нужен для корректных маркеров и вывода глав.
+    """
+    if not isinstance(segments, list):
+        return []
+
+    project = resolve.GetProjectManager().GetCurrentProject()
+    timeline = project.GetCurrentTimeline()
+    fps_setting = timeline.GetSetting("timelineFrameRate")
+    try:
+        fps = float(fps_setting)
+    except Exception:
+        fps = 25.0
+
+    start_frame = 0
+    try:
+        get_start_frame = getattr(timeline, "GetStartFrame", None)
+        if callable(get_start_frame):
+            start_frame = int(get_start_frame())
+    except Exception:
+        start_frame = 0
+
+    if start_frame <= 0:
+        return segments
+
+    normalized = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        fixed = dict(seg)
+        for key in ("start", "end"):
+            tc = str(fixed.get(key, "")).strip()
+            if not tc:
+                continue
+            try:
+                frame = timecode_to_frames(tc, fps)
+                if frame >= start_frame:
+                    frame -= start_frame
+                fixed[key] = frame_to_srt_time(frame, fps)
+            except Exception:
+                pass
+        normalized.append(fixed)
+    return normalized
+
+def format_rutube_chapters(segments):
+    """Возвращает строки глав в строгом формате RUTUBE: ЧЧ:ММ:СС - Название."""
+    if not isinstance(segments, list):
+        return ""
+
+    lines = []
+    seen = set()
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        title = str(seg.get("title", "Тема")).strip() or "Тема"
+        start = str(seg.get("start", "")).strip()
+        if not start:
+            continue
+        try:
+            stamp = seconds_to_hhmmss(timecode_to_seconds(start))
+        except Exception:
+            continue
+        line = f"{stamp} - {title}"
+        if line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+    return "\n".join(lines)
+
 def create_markers_on_timeline(resolve, segments):
     """
     Создаёт маркеры на таймлайне для каждого сегмента
@@ -748,7 +843,7 @@ def create_markers_on_timeline(resolve, segments):
         fps = float(fps_setting)
     except:
         fps = 25.0  # По умолчанию, если не удалось получить
-    
+
     # Удаляем существующие маркеры (опционально - можно закомментировать)
     # timeline.DeleteMarkersByColor("Blue")
     
@@ -830,8 +925,23 @@ def main():
         except Exception:
             pass
         return
+
+    segments = normalize_segments_to_timeline_start(resolve, segments)
     
     print(f"Получено {len(segments)} тематических сегментов")
+
+    if PRINT_RUTUBE_CHAPTERS:
+        rutube_text = format_rutube_chapters(segments)
+        if rutube_text:
+            print("\nГлавы для RUTUBE (строгий формат):")
+            print(rutube_text)
+            if RUTUBE_CHAPTERS_PATH:
+                try:
+                    with open(RUTUBE_CHAPTERS_PATH, "w", encoding="utf-8") as f:
+                        f.write(rutube_text + "\n")
+                    print(f"Сохранено в файл: {RUTUBE_CHAPTERS_PATH}")
+                except Exception as e:
+                    print(f"Не удалось сохранить главы в файл: {e}")
     
     # Шаг 4: Создаём маркеры
     print("\n[4/4] Создание маркеров на таймлайне...")
