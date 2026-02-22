@@ -18,14 +18,16 @@ from datetime import timedelta
 # Заполните эти параметры под вашу систему
 LLM_API_BASE = "http://localhost:1234/v1"  # URL вашего LLM Studio (обычно localhost:1234)
 LLM_API_KEY = "not-needed"                  # Если не требуется, оставьте "not-needed"
-LLM_MODEL = "liquid/lfm2.5-1.2b"               # Название модели, которую вы используете
+LLM_MODEL = "qwen3-14b"               # Название модели, которую вы используете
 MANUAL_SRT_PATH = ""                  # Если авто-экспорт недоступен, укажите путь к .srt здесь
 AUTO_CREATE_SUBTITLES_FROM_AUDIO = False    # Создать субтитры из аудио, если нет готового SRT
 SUBTITLE_TRACK_INDEX = 0                    # 0 = авто-поиск, иначе номер subtitle track (1..N)
 
 # Настройки для анализа
-MAX_CHARS_PER_REQUEST = 4096  # Макс. символов для отправки в LLM (чтобы не превысить контекст)
+MAX_CHARS_PER_REQUEST = 16000  # Макс. символов для отправки в LLM (чтобы не превысить контекст)
 TEMPERATURE = 0.2              # Температура генерации (меньше = более детерминированно)
+USE_RESPONSE_FORMAT = True     # Включить response_format в /chat/completions
+CHUNK_OVERLAP_LINES = 3        # Перекрытие строк между чанками для более ровных границ тем
 # =====================================
 
 def get_resolve():
@@ -553,6 +555,29 @@ JSON ответ:"""
         "temperature": TEMPERATURE,
         "max_tokens": 2000
     }
+
+    if USE_RESPONSE_FORMAT:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "topic_segments",
+                "strict": True,
+                "schema": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "start": {"type": "string"},
+                            "end": {"type": "string"},
+                            "title": {"type": "string"},
+                            "description": {"type": "string"}
+                        },
+                        "required": ["start", "end", "title", "description"],
+                        "additionalProperties": False
+                    }
+                }
+            }
+        }
     
     try:
         response = requests.post(
@@ -561,6 +586,16 @@ JSON ответ:"""
             json=payload,
             timeout=120  # Увеличиваем таймаут для больших текстов
         )
+        if response.status_code >= 400 and USE_RESPONSE_FORMAT:
+            # Некоторые OpenAI-совместимые серверы не поддерживают response_format.
+            fallback_payload = dict(payload)
+            fallback_payload.pop("response_format", None)
+            response = requests.post(
+                f"{LLM_API_BASE}/chat/completions",
+                headers=headers,
+                json=fallback_payload,
+                timeout=120
+            )
         
         if response.status_code == 200:
             result = response.json()
@@ -575,8 +610,11 @@ JSON ответ:"""
             content = content.strip()
             
             try:
-                segments = json.loads(content)
-                return segments
+                parsed = json.loads(content)
+                # Поддержка редких обёрток вида {"segments":[...]}
+                if isinstance(parsed, dict) and isinstance(parsed.get("segments"), list):
+                    return parsed.get("segments")
+                return parsed
             except json.JSONDecodeError as e:
                 print(f"Ошибка парсинга JSON: {e}")
                 print(f"Полученный ответ: {content[:500]}...")
@@ -592,6 +630,93 @@ JSON ответ:"""
     except Exception as e:
         print(f"Ошибка при запросе к LLM: {e}")
         return None
+
+def _split_text_with_timecodes_into_chunks(text, max_chars, overlap_lines=0):
+    """Делит текст вида [time] text на чанки по строкам, не обрезая середину строки."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    chunks = []
+    current = []
+    current_len = 0
+
+    for line in lines:
+        line_len = len(line) + 1
+        if current and current_len + line_len > max_chars:
+            chunks.append("\n".join(current))
+            if overlap_lines > 0:
+                current = current[-overlap_lines:]
+                current_len = sum(len(x) + 1 for x in current)
+            else:
+                current = []
+                current_len = 0
+        current.append(line)
+        current_len += line_len
+
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+def _normalize_and_deduplicate_segments(segments):
+    """Чистит и удаляет дубли сегментов по start-timecode."""
+    if not isinstance(segments, list):
+        return []
+
+    normalized = []
+    seen = set()
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        start = str(seg.get("start", "")).strip()
+        end = str(seg.get("end", "")).strip()
+        title = str(seg.get("title", "Тема")).strip() or "Тема"
+        description = str(seg.get("description", "")).strip()
+
+        if not start:
+            continue
+        key = start
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append({
+            "start": start,
+            "end": end if end else start,
+            "title": title,
+            "description": description
+        })
+
+    try:
+        normalized.sort(key=lambda s: timecode_to_frames(s["start"], 25.0))
+    except Exception:
+        pass
+    return normalized
+
+def analyze_full_text_with_llm(text):
+    """Анализирует весь текст: по чанкам, затем объединяет сегменты."""
+    chunks = _split_text_with_timecodes_into_chunks(
+        text,
+        max_chars=MAX_CHARS_PER_REQUEST,
+        overlap_lines=CHUNK_OVERLAP_LINES
+    )
+    if not chunks:
+        return None
+
+    if len(chunks) == 1:
+        return analyze_text_with_llm(chunks[0])
+
+    all_segments = []
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, start=1):
+        print(f"Анализ чанка {idx}/{total}...")
+        chunk_segments = analyze_text_with_llm(chunk)
+        if isinstance(chunk_segments, list):
+            all_segments.extend(chunk_segments)
+        else:
+            print(f"Предупреждение: чанк {idx} не дал валидный список сегментов.")
+
+    merged = _normalize_and_deduplicate_segments(all_segments)
+    return merged if merged else None
 
 def timecode_to_frames(timecode_str, fps):
     """
@@ -697,7 +822,7 @@ def main():
     print(f"Подключение к: {LLM_API_BASE}")
     print("Это может занять некоторое время...")
     
-    segments = analyze_text_with_llm(text_with_timecodes)
+    segments = analyze_full_text_with_llm(text_with_timecodes)
     if not segments:
         print("Ошибка: Не удалось получить ответ от LLM")
         try:
@@ -724,7 +849,10 @@ def main():
     except Exception:
         pass
 
-    input("\nНажмите Enter для завершения...")
+    try:
+        input("\nНажмите Enter для завершения...")
+    except Exception:
+        pass
 
 if __name__ == "__main__":
     main()
